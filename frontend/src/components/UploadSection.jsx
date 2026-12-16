@@ -15,13 +15,15 @@ import {
   ArrowUpRight,
   AlertCircle,
   Loader2,
-  Lock,
   Zap,
-  Globe,
-  HardDrive
+  Globe
 } from 'lucide-react';
-import { formatBytes, getFileCategory } from '../utils/formatters';
+import { formatBytes, getFileCategory, computeExpiryIso } from '../utils/formatters';
 import { saveClientTransfer } from '../utils/clientStorage';
+
+const CHUNK_THRESHOLD_BYTES = 20 * 1024 * 1024; // 20 MB
+const CHUNK_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB per chunk (safe for cloud proxies like Render)
+const OFFLINE_MAX_BYTES = 250 * 1024 * 1024; // 250 MB safety cap for browser IndexedDB fallback
 
 export default function UploadSection({ onUploadSuccess, showToast }) {
   const [isDragOver, setIsDragOver] = useState(false);
@@ -30,6 +32,7 @@ export default function UploadSection({ onUploadSuccess, showToast }) {
   const [burnAfterDownload, setBurnAfterDownload] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadStatusText, setUploadStatusText] = useState('Uploading to server...');
   const [uploadStats, setUploadStats] = useState({ loaded: 0, total: 0, percent: 0 });
   const [uploadError, setUploadError] = useState('');
   const fileInputRef = useRef(null);
@@ -75,17 +78,58 @@ export default function UploadSection({ onUploadSuccess, showToast }) {
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  const performClientUpload = async (file) => {
+  const finishUploadSuccess = (record, toastMsg) => {
+    setUploadProgress(100);
+    setTimeout(() => {
+      setIsUploading(false);
+      setUploadProgress(0);
+      setUploadStatusText('Uploading to server...');
+      setSelectedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      onUploadSuccess([record]);
+      if (toastMsg) showToast(toastMsg, 'success');
+    }, 250);
+  };
+
+  const failUpload = (message) => {
+    setIsUploading(false);
+    setUploadProgress(0);
+    setUploadStatusText('Uploading to server...');
+    setUploadError(message);
+    showToast(message, 'error');
+  };
+
+  const checkBackendReachable = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
     try {
+      const res = await fetch('/api/health', { signal: controller.signal });
+      return res.ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const performClientUpload = async (file) => {
+    if (file.size > OFFLINE_MAX_BYTES) {
+      failUpload(
+        `File (${formatBytes(file.size)}) is too large for browser-only Client Mode. Start the QuickShare backend server to upload 5GB+ files.`
+      );
+      return;
+    }
+
+    try {
+      setUploadStatusText('Saving to browser storage...');
       for (let p = 25; p <= 90; p += 25) {
         setUploadProgress(p);
         await new Promise((r) => setTimeout(r, 60));
       }
-      setUploadProgress(100);
 
       const transferId = 't-' + Math.random().toString(36).substring(2, 9) + '-' + Date.now().toString(36);
       const shortCode = Math.floor(100000 + Math.random() * 900000).toString();
-      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      const expiresAt = computeExpiryIso(expiry);
 
       const record = {
         transferId,
@@ -103,27 +147,154 @@ export default function UploadSection({ onUploadSuccess, showToast }) {
 
       const saved = await saveClientTransfer(record, file);
       if (!saved) {
-        throw new Error('Browser offline storage limit reached for very large files. Run the backend server for 5GB+ transfers.');
+        throw new Error('Browser offline storage limit reached. Run the backend server for large transfers.');
       }
 
-      setTimeout(() => {
-        setIsUploading(false);
-        setUploadProgress(0);
-        setSelectedFile(null);
-        if (fileInputRef.current) fileInputRef.current.value = '';
-        onUploadSuccess([record]);
-        showToast('File stored and share link generated!', 'success');
-      }, 200);
+      finishUploadSuccess(record, 'File stored and share link generated!');
     } catch (err) {
-      setIsUploading(false);
-      setUploadProgress(0);
-      const msg = err.message || 'Offline upload failed. For large files (e.g. 5GB+), please ensure the QuickShare backend server is running.';
-      setUploadError(msg);
-      showToast(msg, 'error');
+      failUpload(err.message || 'Offline upload failed. Please ensure the QuickShare backend server is running.');
     }
   };
 
-  const handleUpload = () => {
+  const uploadSingleRequest = (file) =>
+    new Promise((resolve, reject) => {
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('expiry', expiry);
+      formData.append('burnAfterDownload', burnAfterDownload);
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/upload');
+
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) {
+          const percent = Math.min(99, Math.round((event.loaded / event.total) * 100));
+          setUploadProgress(percent);
+          setUploadStats({ loaded: event.loaded, total: event.total, percent });
+        }
+      };
+
+      xhr.onload = () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          data = {};
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300) {
+          const fileResult = data.file || (data.files && data.files[0]);
+          if (fileResult) {
+            resolve(fileResult);
+          } else {
+            reject(new Error('Server returned an unexpected upload response.'));
+          }
+        } else {
+          reject(new Error(data.error || `Upload failed with server status ${xhr.status}.`));
+        }
+      };
+
+      xhr.onerror = () => {
+        reject(new Error('Network connection interrupted while uploading to the server.'));
+      };
+
+      xhr.send(formData);
+    });
+
+  const uploadChunkWithProgress = (uploadId, chunkIndex, chunkBlob, baseLoaded, totalSize) =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/upload/chunk');
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('x-upload-id', uploadId);
+      xhr.setRequestHeader('x-chunk-index', String(chunkIndex));
+
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) {
+          const loaded = Math.min(totalSize, baseLoaded + event.loaded);
+          const percent = Math.min(99, Math.round((loaded / totalSize) * 100));
+          setUploadProgress(percent);
+          setUploadStats({ loaded, total: totalSize, percent });
+        }
+      };
+
+      xhr.onload = () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          data = {};
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+        } else {
+          reject(new Error(data.error || `Chunk ${chunkIndex + 1} failed (HTTP ${xhr.status}).`));
+        }
+      };
+
+      xhr.onerror = () => {
+        reject(new Error(`Network error while sending chunk ${chunkIndex + 1}.`));
+      };
+
+      xhr.send(chunkBlob);
+    });
+
+  const uploadChunked = async (file) => {
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE_BYTES));
+    setUploadStatusText(`Initializing upload (${totalChunks} chunks)...`);
+
+    const initRes = await fetch('/api/upload/init', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        originalName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        totalSize: file.size,
+        totalChunks,
+        expiry,
+        burnAfterDownload,
+      }),
+    });
+
+    const initData = await initRes.json().catch(() => ({}));
+    if (!initRes.ok || !initData.uploadId) {
+      throw new Error(initData.error || `Failed to initialize upload (HTTP ${initRes.status}).`);
+    }
+
+    const { uploadId } = initData;
+
+    try {
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * CHUNK_SIZE_BYTES;
+        const end = Math.min(file.size, start + CHUNK_SIZE_BYTES);
+        const chunk = file.slice(start, end);
+
+        setUploadStatusText(`Uploading chunk ${i + 1} of ${totalChunks}...`);
+        await uploadChunkWithProgress(uploadId, i, chunk, start, file.size);
+      }
+
+      setUploadStatusText('Finalizing file on server...');
+      const completeRes = await fetch('/api/upload/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uploadId }),
+      });
+
+      const completeData = await completeRes.json().catch(() => ({}));
+      const fileResult = completeData.file || (completeData.files && completeData.files[0]);
+      if (!completeRes.ok || !fileResult) {
+        throw new Error(completeData.error || `Failed to finalize upload (HTTP ${completeRes.status}).`);
+      }
+
+      return fileResult;
+    } catch (err) {
+      // Best-effort cleanup of incomplete upload session on server
+      fetch(`/api/upload/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }).catch(() => {});
+      throw err;
+    }
+  };
+
+  const handleUpload = async () => {
     if (!selectedFile) {
       showToast('Please select a file to upload.', 'error');
       return;
@@ -131,60 +302,25 @@ export default function UploadSection({ onUploadSuccess, showToast }) {
 
     setIsUploading(true);
     setUploadError('');
-    setUploadProgress(5);
-    setUploadStats({ loaded: 0, total: selectedFile.size, percent: 5 });
+    setUploadProgress(1);
+    setUploadStatusText('Connecting to server...');
+    setUploadStats({ loaded: 0, total: selectedFile.size, percent: 1 });
 
-    const formData = new FormData();
-    formData.append('file', selectedFile);
-    formData.append('expiry', expiry);
-    formData.append('burnAfterDownload', burnAfterDownload);
+    const backendOnline = await checkBackendReachable();
+    if (!backendOnline) {
+      await performClientUpload(selectedFile);
+      return;
+    }
 
     try {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/upload');
-
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) {
-          const percent = Math.round((event.loaded / event.total) * 100);
-          setUploadProgress(percent);
-          setUploadStats({
-            loaded: event.loaded,
-            total: event.total,
-            percent,
-          });
-        }
-      };
-
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          setUploadProgress(100);
-          try {
-            const data = JSON.parse(xhr.responseText);
-            setTimeout(() => {
-              setIsUploading(false);
-              setUploadProgress(0);
-              const fileResult = data.file || (data.files && data.files[0]);
-              setSelectedFile(null);
-              if (fileInputRef.current) fileInputRef.current.value = '';
-              onUploadSuccess([fileResult]);
-            }, 300);
-          } catch (e) {
-            performClientUpload(selectedFile);
-          }
-        } else {
-          // If server returned 404/500/offline, use client storage fallback
-          performClientUpload(selectedFile);
-        }
-      };
-
-      xhr.onerror = () => {
-        // Backend offline or running on static host (e.g. GitHub Pages)
-        performClientUpload(selectedFile);
-      };
-
-      xhr.send(formData);
+      setUploadStatusText('Uploading to server...');
+      const fileResult =
+        selectedFile.size > CHUNK_THRESHOLD_BYTES
+          ? await uploadChunked(selectedFile)
+          : await uploadSingleRequest(selectedFile);
+      finishUploadSuccess(fileResult);
     } catch (err) {
-      performClientUpload(selectedFile);
+      failUpload(err.message || 'Upload failed. Please try again.');
     }
   };
 
@@ -369,7 +505,7 @@ export default function UploadSection({ onUploadSuccess, showToast }) {
           <div className="progress-container" id="upload-progress-container">
             <div className="progress-header">
               <span>
-                Uploading to server...
+                {uploadStatusText}
                 {uploadStats.total > 0 && (
                   <span style={{ marginLeft: '0.5rem', opacity: 0.85, fontSize: '0.8rem' }}>
                     ({formatBytes(uploadStats.loaded)} / {formatBytes(uploadStats.total)})

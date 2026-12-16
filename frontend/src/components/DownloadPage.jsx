@@ -59,7 +59,7 @@ export default function DownloadPage({ transferId, onGoHome, showToast }) {
         setIsLoading(false);
         return;
       }
-    } catch (err) {
+    } catch {
       // Backend not running / static host
     }
 
@@ -77,7 +77,9 @@ export default function DownloadPage({ transferId, onGoHome, showToast }) {
         setIsLoading(false);
         return;
       }
-    } catch (e) {}
+    } catch {
+      // IndexedDB unavailable or empty
+    }
 
     setErrorStatus('not_found');
     setErrorMessage('The requested file transfer does not exist or was removed.');
@@ -269,7 +271,7 @@ export default function DownloadPage({ transferId, onGoHome, showToast }) {
               marginBottom: '2rem' 
             }}
           >
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '1rem', textAlign: 'left' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '1rem', textAlign: 'left' }}>
               <div>
                 <span style={{ fontSize: '0.75rem', color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700 }}>File Size</span>
                 <p style={{ fontSize: '1.15rem', fontWeight: 800, color: '#000000', marginTop: '0.15rem' }}>

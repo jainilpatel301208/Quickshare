@@ -16,7 +16,7 @@ import {
   Code,
   RefreshCw
 } from 'lucide-react';
-import { formatBytes, formatTimeAgo, formatExpiry, getFileCategory } from '../utils/formatters';
+import { formatBytes, formatTimeAgo, formatExpiry, getFileCategory, buildShareUrl } from '../utils/formatters';
 
 export default function ActiveTransfers({ 
   files = [], 
@@ -29,7 +29,7 @@ export default function ActiveTransfers({
 
   const copyShareLink = (file) => {
     const transferId = file.transferId || file.id;
-    const url = `${window.location.origin}/download/${transferId}`;
+    const url = buildShareUrl(transferId);
     navigator.clipboard.writeText(url);
     setCopiedId(transferId);
     setTimeout(() => setCopiedId(null), 2000);
@@ -161,7 +161,12 @@ export default function ActiveTransfers({
 
                   <div style={{ display: 'flex', gap: '0.4rem' }}>
                     <a
-                      href={`/download/${transferId}`}
+                      href={buildShareUrl(transferId)}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        window.history.pushState({}, '', `?download=${encodeURIComponent(transferId)}`);
+                        window.dispatchEvent(new PopStateEvent('popstate'));
+                      }}
                       className="icon-btn"
                       title="Open download page"
                       id={`open-transfer-page-${transferId}`}

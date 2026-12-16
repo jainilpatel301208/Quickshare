@@ -1,15 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { 
-  KeyRound, 
   Search, 
   Download, 
-  FileText, 
   File,
   AlertCircle,
   Loader2,
   Flame
 } from 'lucide-react';
-import { formatBytes, formatExpiry, getFileCategory } from '../utils/formatters';
+import { formatBytes, formatExpiry } from '../utils/formatters';
 import { getClientTransfer, deleteClientTransfer } from '../utils/clientStorage';
 
 export default function ReceiveSection({ initialCode = '', showToast }) {
@@ -17,17 +15,9 @@ export default function ReceiveSection({ initialCode = '', showToast }) {
   const [fileData, setFileData] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
-  const [downloadSuccess, setDownloadSuccess] = useState(false);
 
-  useEffect(() => {
-    if (initialCode) {
-      setCode(initialCode);
-      lookupFile(initialCode);
-    }
-  }, [initialCode]);
-
-  const lookupFile = async (codeToLookup) => {
-    const trimmed = (codeToLookup || code).trim();
+  const lookupFile = useCallback(async (codeToLookup) => {
+    const trimmed = (codeToLookup ?? '').trim();
     if (!trimmed) {
       showToast('Please enter a 6-digit code or file ID.', 'error');
       return;
@@ -36,7 +26,6 @@ export default function ReceiveSection({ initialCode = '', showToast }) {
     setIsLoading(true);
     setErrorMessage('');
     setFileData(null);
-    setDownloadSuccess(false);
 
     try {
       const res = await fetch(`/api/files/${trimmed}`);
@@ -46,26 +35,42 @@ export default function ReceiveSection({ initialCode = '', showToast }) {
         setIsLoading(false);
         return;
       }
-    } catch (err) {}
+    } catch {
+      // Backend unreachable; fall through to client storage
+    }
 
-    // Check clientStorage
+    // Check clientStorage (and verify expiry)
     try {
       const clientFile = await getClientTransfer(trimmed);
       if (clientFile) {
-        setFileData(clientFile);
+        if (clientFile.expiresAt && new Date(clientFile.expiresAt).getTime() < Date.now()) {
+          await deleteClientTransfer(clientFile.id);
+          setErrorMessage('This file transfer has expired.');
+          showToast('File transfer expired', 'error');
+        } else {
+          setFileData(clientFile);
+        }
         setIsLoading(false);
         return;
       }
-    } catch (e) {}
+    } catch {
+      // IndexedDB unavailable
+    }
 
     setErrorMessage('File not found or link has expired.');
     showToast('File not found', 'error');
     setIsLoading(false);
-  };
+  }, [showToast]);
+
+  useEffect(() => {
+    if (initialCode) {
+      setCode(initialCode);
+      lookupFile(initialCode);
+    }
+  }, [initialCode, lookupFile]);
 
   const handleDownload = () => {
     if (!fileData) return;
-    setDownloadSuccess(true);
     showToast(`Downloading "${fileData.originalName}"...`, 'success');
 
     if (fileData.blob) {

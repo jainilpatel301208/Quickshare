@@ -94,13 +94,15 @@ export default function App() {
         setIsLoadingTransfers(false);
         return;
       }
-    } catch (err) {}
+    } catch {
+      // Fall through to client storage when backend is unreachable
+    }
 
     // Fallback to clientStorage when backend is unreachable (e.g. GitHub Pages)
     try {
       const clientFiles = await getAllClientTransfers();
       setAllFiles(clientFiles || []);
-    } catch (e) {
+    } catch {
       setAllFiles([]);
     }
     setIsServerOnline(false);
@@ -134,7 +136,9 @@ export default function App() {
         }
         return;
       }
-    } catch (err) {}
+    } catch {
+      // Backend unreachable; delete from client storage fallback
+    }
 
     await deleteClientTransfer(id);
     showToast(`Deleted "${fileName}"`, 'info');

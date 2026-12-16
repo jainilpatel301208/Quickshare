@@ -1,7 +1,7 @@
 import React from 'react';
-import { Share2, HardDrive } from 'lucide-react';
+import { Share2 } from 'lucide-react';
 
-export default function Navbar({ isServerOnline, fileCount }) {
+export default function Navbar({ isServerOnline }) {
   return (
     <header className="navbar">
       <a href="/" className="brand-logo" id="brand-logo">

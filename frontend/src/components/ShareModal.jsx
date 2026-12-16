@@ -11,7 +11,7 @@ import {
   ShieldCheck,
   Link2
 } from 'lucide-react';
-import { formatBytes, formatExpiry } from '../utils/formatters';
+import { formatBytes, formatExpiry, buildShareUrl } from '../utils/formatters';
 
 export default function ShareModal({ uploadedFiles, onReset, showToast }) {
   const [copiedLinkIndex, setCopiedLinkIndex] = useState(null);
@@ -27,7 +27,9 @@ export default function ShareModal({ uploadedFiles, onReset, showToast }) {
         origin: { y: 0.6 },
         colors: ['#000000', '#333333', '#666666', '#999999', '#ffffff'],
       });
-    } catch (e) {}
+    } catch {
+      // Confetti is decorative; ignore failures in headless environments
+    }
   }, []);
 
   const copyToClipboard = (text, type, index) => {
@@ -47,11 +49,7 @@ export default function ShareModal({ uploadedFiles, onReset, showToast }) {
     }
   };
 
-  const getFullShareUrl = (file) => {
-    const transferId = file.transferId || file.id;
-    const base = window.location.href.split('?')[0].split('#')[0].replace(/\/download\/.*$/, '').replace(/\/$/, '');
-    return `${base}/?download=${transferId}`;
-  };
+  const getFullShareUrl = (file) => buildShareUrl(file.transferId || file.id);
 
   return (
     <div className="glass-card success-card" id="share-success-card">
@@ -132,10 +130,10 @@ export default function ShareModal({ uploadedFiles, onReset, showToast }) {
                 <span 
                   style={{ 
                     fontFamily: 'var(--font-mono)', 
-                    fontSize: '0.84rem', 
+                    fontSize: '0.74rem', 
                     color: '#000000',
                     fontWeight: 700,
-                    wordBreak: 'break-all',
+                    overflowWrap: 'anywhere',
                     textAlign: 'center',
                     padding: '0.2rem 0'
                   }}

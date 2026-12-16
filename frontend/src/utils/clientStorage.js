@@ -73,11 +73,17 @@ export async function getAllClientTransfers() {
           if (!item.expiresAt) return true;
           return new Date(item.expiresAt).getTime() > now;
         });
-        resolve(valid.map(({ blob, ...meta }) => meta));
+        resolve(
+          valid.map((item) => {
+            const meta = { ...item };
+            delete meta.blob;
+            return meta;
+          })
+        );
       };
       req.onerror = () => resolve([]);
     });
-  } catch (err) {
+  } catch {
     return [];
   }
 }
@@ -92,7 +98,7 @@ export async function deleteClientTransfer(id) {
       req.onsuccess = () => resolve(true);
       req.onerror = () => resolve(false);
     });
-  } catch (err) {
+  } catch {
     return false;
   }
 }

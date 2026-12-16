@@ -36,6 +36,28 @@ export function formatExpiry(expiresAt) {
   return `Expires in ${days}d`;
 }
 
+export function buildShareUrl(transferId) {
+  const base = window.location.href
+    .split('?')[0]
+    .split('#')[0]
+    .replace(/\/download\/.*$/, '')
+    .replace(/\/$/, '');
+  return `${base}/?download=${encodeURIComponent(transferId)}`;
+}
+
+export function computeExpiryIso(expiryOption) {
+  const now = Date.now();
+  switch (expiryOption) {
+    case '10m':
+      return new Date(now + 10 * 60 * 1000).toISOString();
+    case '1h':
+      return new Date(now + 60 * 60 * 1000).toISOString();
+    case '24h':
+    default:
+      return new Date(now + 24 * 60 * 60 * 1000).toISOString();
+  }
+}
+
 export function getFileCategory(mimeType = '', filename = '') {
   const ext = filename.split('.').pop().toLowerCase();
   

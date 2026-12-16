@@ -25,11 +25,57 @@ const uploadsDir = path.join(__dirname, 'uploads');
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
+const metadataFilePath = path.join(uploadsDir, '.transfers.json');
+const PROTECTED_UPLOAD_FILES = new Set(['.gitkeep', '.transfers.json']);
 
-// In-memory file repository
+// In-memory file repository backed by disk metadata index
 // Map<transferId, FileRecord> & Map<shortCode, transferId>
 const filesStore = new Map();
 const shortCodeMap = new Map();
+const chunkUploads = new Map();
+
+function saveStoreToDisk() {
+  try {
+    const records = Array.from(filesStore.values());
+    fs.writeFileSync(metadataFilePath, JSON.stringify(records, null, 2), 'utf8');
+  } catch (err) {
+    console.error('[Storage] Failed to persist transfer index:', err);
+  }
+}
+
+function loadStoreFromDisk() {
+  if (!fs.existsSync(metadataFilePath)) return;
+  try {
+    const raw = fs.readFileSync(metadataFilePath, 'utf8');
+    const records = JSON.parse(raw);
+    if (!Array.isArray(records)) return;
+
+    const now = Date.now();
+    for (const record of records) {
+      if (!record?.transferId || !record?.storedFileName) continue;
+      if (record.expiresAt && new Date(record.expiresAt).getTime() <= now) continue;
+
+      const filePath = path.join(uploadsDir, record.storedFileName);
+      if (fs.existsSync(filePath)) {
+        filesStore.set(record.transferId, record);
+        if (record.shortCode) {
+          shortCodeMap.set(record.shortCode, record.transferId);
+        }
+      }
+    }
+    console.log(`[Storage] Restored ${filesStore.size} active transfer(s) from disk.`);
+  } catch (err) {
+    console.error('[Storage] Failed to load transfer index:', err);
+  }
+}
+
+// Helper: Generate sanitized unique stored filename
+function buildStoredFileName(originalName) {
+  const uniquePrefix = `${Date.now()}-${uuidv4().slice(0, 8)}`;
+  const ext = path.extname(originalName || '');
+  const sanitizedBase = path.basename(originalName || 'file', ext).replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `${uniquePrefix}-${sanitizedBase}${ext}`;
+}
 
 // Helper: Generate a unique 6-digit share code (e.g. 748291)
 function generateUniqueShortCode() {
@@ -42,7 +88,7 @@ function generateUniqueShortCode() {
   return code;
 }
 
-// Helper: Calculate 24h expiration date
+// Helper: Calculate expiration date
 function calculateExpiryDate(expiryOption) {
   const now = Date.now();
   switch (expiryOption) {
@@ -54,6 +100,37 @@ function calculateExpiryDate(expiryOption) {
     default:
       return new Date(now + DEFAULT_EXPIRY_MS); // 24 hours standard expiry
   }
+}
+
+// Helper: Register completed transfer record
+function registerTransfer({ originalName, storedFileName, mimeType, size, expiry, burnAfterDownload, req }) {
+  const isBurnAfterDownload = burnAfterDownload === 'true' || burnAfterDownload === true;
+  const expiresAt = calculateExpiryDate(expiry);
+  const transferId = uuidv4();
+  const shortCode = generateUniqueShortCode();
+  const host = req.get('host') || `localhost:${PORT}`;
+
+  const record = {
+    transferId,
+    id: transferId,
+    shortCode,
+    originalName,
+    storedFileName,
+    mimeType: mimeType || 'application/octet-stream',
+    size,
+    uploadedAt: new Date().toISOString(),
+    expiresAt: expiresAt.toISOString(),
+    burnAfterDownload: isBurnAfterDownload,
+    downloadCount: 0,
+    downloadUrl: `${req.protocol}://${host}/api/download/${transferId}`,
+  };
+
+  filesStore.set(transferId, record);
+  shortCodeMap.set(shortCode, transferId);
+  saveStoreToDisk();
+
+  console.log(`[Upload] Transfer created: ID=${transferId}, Name="${record.originalName}", Size=${record.size}B, Expires=${record.expiresAt}`);
+  return record;
 }
 
 // Helper: Delete file from disk and store
@@ -73,43 +150,68 @@ function removeFileRecord(transferId) {
 
   shortCodeMap.delete(file.shortCode);
   filesStore.delete(transferId);
+  saveStoreToDisk();
 }
 
 // Helper: Clean up expired temporary files and orphan disk files
 function cleanupExpiredFiles() {
   const now = new Date();
-  
+  const nowMs = now.getTime();
+  let removedAny = false;
+
   // 1. Remove expired registered records
   for (const [id, file] of filesStore.entries()) {
     if (file.expiresAt && new Date(file.expiresAt) < now) {
-      console.log(`[Auto-cleanup] Removing 24h expired file: "${file.originalName}" (${id})`);
+      console.log(`[Auto-cleanup] Removing expired file: "${file.originalName}" (${id})`);
       removeFileRecord(id);
+      removedAny = true;
     }
   }
 
-  // 2. Clean orphan disk files older than 24 hours
+  // 2. Clean stale incomplete chunk upload sessions (> 24h)
+  for (const [uploadId, session] of chunkUploads.entries()) {
+    if (nowMs - session.createdAt > DEFAULT_EXPIRY_MS) {
+      if (fs.existsSync(session.tempFilePath)) {
+        try {
+          fs.unlinkSync(session.tempFilePath);
+        } catch (err) {
+          console.error('[Auto-cleanup] Failed deleting stale chunk temp file:', err);
+        }
+      }
+      chunkUploads.delete(uploadId);
+    }
+  }
+
+  // 3. Clean orphan disk files older than 24 hours (skipping protected metadata files)
   try {
     const diskFiles = fs.readdirSync(uploadsDir);
     const activeStoredNames = new Set(Array.from(filesStore.values()).map((f) => f.storedFileName));
+    const activeTempNames = new Set(Array.from(chunkUploads.values()).map((s) => path.basename(s.tempFilePath)));
 
     for (const fileName of diskFiles) {
-      if (!activeStoredNames.has(fileName)) {
+      if (PROTECTED_UPLOAD_FILES.has(fileName)) continue;
+      if (!activeStoredNames.has(fileName) && !activeTempNames.has(fileName)) {
         const filePath = path.join(uploadsDir, fileName);
         try {
           const stats = fs.statSync(filePath);
-          const ageMs = Date.now() - stats.mtimeMs;
+          const ageMs = nowMs - stats.mtimeMs;
           if (ageMs > DEFAULT_EXPIRY_MS) {
             fs.unlinkSync(filePath);
             console.log(`[Auto-cleanup] Removed orphan temporary file: ${fileName}`);
           }
-        } catch (e) {}
+        } catch (err) {
+          console.error(`[Auto-cleanup] Error inspecting ${fileName}:`, err);
+        }
       }
     }
   } catch (err) {
     console.error('[Auto-cleanup] Error scanning uploads dir:', err);
   }
+
+  if (removedAny) saveStoreToDisk();
 }
 
+loadStoreFromDisk();
 // Run periodic cleanup every 60 seconds
 setInterval(cleanupExpiredFiles, 60 * 1000);
 cleanupExpiredFiles(); // Run on startup
@@ -120,10 +222,7 @@ const storage = multer.diskStorage({
     cb(null, uploadsDir);
   },
   filename: (req, file, cb) => {
-    const uniquePrefix = `${Date.now()}-${uuidv4().slice(0, 8)}`;
-    const ext = path.extname(file.originalname);
-    const sanitizedBase = path.basename(file.originalname, ext).replace(/[^a-zA-Z0-9_-]/g, '_');
-    cb(null, `${uniquePrefix}-${sanitizedBase}${ext}`);
+    cb(null, buildStoredFileName(file.originalname));
   },
 });
 
@@ -139,6 +238,7 @@ const upload = multer({
 app.use(cors({
   origin: '*',
   methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'x-upload-id', 'x-chunk-index'],
 }));
 app.use(express.json());
 
@@ -156,7 +256,7 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// 2. Upload single file
+// 2. Upload single file (direct upload)
 const uploadMiddleware = upload.fields([
   { name: 'file', maxCount: 1 },
   { name: 'files', maxCount: 1 },
@@ -188,39 +288,159 @@ app.post('/api/upload', (req, res) => {
     }
 
     const { expiry = '24h', burnAfterDownload = 'false' } = req.body;
-    const isBurnAfterDownload = burnAfterDownload === 'true' || burnAfterDownload === true;
-    const expiresAt = calculateExpiryDate(expiry);
-
-    const transferId = uuidv4();
-    const shortCode = generateUniqueShortCode();
-
-    const record = {
-      transferId,
-      id: transferId,
-      shortCode,
+    const record = registerTransfer({
       originalName: Buffer.from(file.originalname, 'latin1').toString('utf8'),
       storedFileName: file.filename,
-      mimeType: file.mimetype || 'application/octet-stream',
+      mimeType: file.mimetype,
       size: file.size,
-      uploadedAt: new Date().toISOString(),
-      expiresAt: expiresAt.toISOString(), // 24h expiration timestamp
-      burnAfterDownload: isBurnAfterDownload,
-      downloadCount: 0,
-      downloadUrl: `http://localhost:${PORT}/api/download/${transferId}`,
-    };
-
-    filesStore.set(transferId, record);
-    shortCodeMap.set(shortCode, transferId);
-
-    console.log(`[Upload] Transfer created: ID=${transferId}, Name="${record.originalName}", Size=${record.size}B, Expires=${record.expiresAt}`);
+      expiry,
+      burnAfterDownload,
+      req,
+    });
 
     return res.status(201).json({
       message: 'File uploaded successfully!',
-      transferId,
+      transferId: record.transferId,
       file: record,
       files: [record],
     });
   });
+});
+
+// 2b. Chunked upload endpoints (prevents proxy timeouts for multi-GB uploads on Render/cloud)
+app.post('/api/upload/init', (req, res) => {
+  const { originalName, mimeType, totalSize, totalChunks, expiry = '24h', burnAfterDownload = false } = req.body || {};
+
+  if (!originalName || !Number.isInteger(totalChunks) || totalChunks < 1) {
+    return res.status(400).json({ error: 'Invalid chunked upload initialization payload.' });
+  }
+
+  if (Number.isFinite(MAX_FILE_SIZE_BYTES) && totalSize > MAX_FILE_SIZE_BYTES) {
+    return res.status(413).json({
+      error: `File size exceeds the configured limit of ${MAX_FILE_SIZE_MB} MB.`,
+    });
+  }
+
+  const uploadId = uuidv4();
+  const storedFileName = buildStoredFileName(originalName);
+  const tempFilePath = path.join(uploadsDir, `.part-${uploadId}-${storedFileName}`);
+
+  try {
+    fs.writeFileSync(tempFilePath, Buffer.alloc(0));
+  } catch (err) {
+    console.error('[Chunked Upload] Failed to allocate temp file:', err);
+    return res.status(500).json({ error: 'Failed to prepare server storage for upload.' });
+  }
+
+  chunkUploads.set(uploadId, {
+    uploadId,
+    originalName,
+    storedFileName,
+    tempFilePath,
+    mimeType: mimeType || 'application/octet-stream',
+    totalSize: Number(totalSize) || 0,
+    totalChunks,
+    receivedChunks: 0,
+    expiry,
+    burnAfterDownload,
+    createdAt: Date.now(),
+  });
+
+  return res.status(201).json({ uploadId });
+});
+
+app.post(
+  '/api/upload/chunk',
+  express.raw({ type: 'application/octet-stream', limit: '64mb' }),
+  async (req, res) => {
+    const uploadId = req.headers['x-upload-id'] || req.query.uploadId;
+    const chunkIndex = parseInt(req.headers['x-chunk-index'] ?? req.query.chunkIndex, 10);
+
+    const session = chunkUploads.get(uploadId);
+    if (!session) {
+      return res.status(404).json({ error: 'Upload session not found or expired.' });
+    }
+
+    if (Number.isNaN(chunkIndex) || chunkIndex !== session.receivedChunks) {
+      return res.status(409).json({
+        error: `Out-of-order chunk received (expected ${session.receivedChunks}, got ${chunkIndex}).`,
+      });
+    }
+
+    if (!Buffer.isBuffer(req.body)) {
+      return res.status(400).json({ error: 'Missing binary chunk payload.' });
+    }
+
+    try {
+      await fs.promises.appendFile(session.tempFilePath, req.body);
+      session.receivedChunks += 1;
+      return res.status(200).json({
+        receivedChunks: session.receivedChunks,
+        totalChunks: session.totalChunks,
+      });
+    } catch (err) {
+      console.error('[Chunked Upload] Error writing chunk:', err);
+      return res.status(500).json({ error: 'Failed writing file chunk to server disk.' });
+    }
+  }
+);
+
+app.post('/api/upload/complete', (req, res) => {
+  const { uploadId } = req.body || {};
+  const session = chunkUploads.get(uploadId);
+
+  if (!session) {
+    return res.status(404).json({ error: 'Upload session not found or already completed.' });
+  }
+
+  if (session.receivedChunks !== session.totalChunks) {
+    return res.status(400).json({
+      error: `Upload incomplete (${session.receivedChunks}/${session.totalChunks} chunks received).`,
+    });
+  }
+
+  const finalPath = path.join(uploadsDir, session.storedFileName);
+  try {
+    fs.renameSync(session.tempFilePath, finalPath);
+    const stats = fs.statSync(finalPath);
+    chunkUploads.delete(uploadId);
+
+    const record = registerTransfer({
+      originalName: session.originalName,
+      storedFileName: session.storedFileName,
+      mimeType: session.mimeType,
+      size: stats.size,
+      expiry: session.expiry,
+      burnAfterDownload: session.burnAfterDownload,
+      req,
+    });
+
+    return res.status(201).json({
+      message: 'File uploaded successfully!',
+      transferId: record.transferId,
+      file: record,
+      files: [record],
+    });
+  } catch (err) {
+    console.error('[Chunked Upload] Finalize error:', err);
+    return res.status(500).json({ error: 'Failed to finalize uploaded file on server.' });
+  }
+});
+
+app.delete('/api/upload/:uploadId', (req, res) => {
+  const session = chunkUploads.get(req.params.uploadId);
+  if (!session) {
+    return res.status(404).json({ error: 'Upload session not found.' });
+  }
+  if (fs.existsSync(session.tempFilePath)) {
+    try {
+      fs.unlinkSync(session.tempFilePath);
+    } catch (err) {
+      console.error('[Chunked Upload] Failed deleting aborted temp file:', err);
+    }
+  }
+  chunkUploads.delete(req.params.uploadId);
+  return res.json({ message: 'Upload session cancelled.' });
 });
 
 // 3. Get active files
@@ -302,6 +522,7 @@ app.get('/api/download/:idOrCode', (req, res) => {
   }
 
   file.downloadCount += 1;
+  saveStoreToDisk();
 
   res.download(filePath, file.originalName, (err) => {
     if (err) {
@@ -346,5 +567,6 @@ const server = app.listen(PORT, () => {
 
 // Configure server timeouts for streaming 5GB+ files
 server.timeout = 0; // No socket timeout
+server.requestTimeout = 0; // Disable Node 18+ default 5-minute request timeout
 server.keepAliveTimeout = 300000; // 5 minutes keepalive
 server.headersTimeout = 305000;
