@@ -9,11 +9,12 @@ import {
   QrCode, 
   ExternalLink,
   ShieldCheck,
-  Link2
+  Link2,
+  Radio
 } from 'lucide-react';
 import { formatBytes, formatExpiry, buildShareUrl } from '../utils/formatters';
 
-export default function ShareModal({ uploadedFiles, onReset, showToast }) {
+export default function ShareModal({ uploadedFiles, onReset, showToast, p2pState }) {
   const [copiedLinkIndex, setCopiedLinkIndex] = useState(null);
   const [copiedCodeIndex, setCopiedCodeIndex] = useState(null);
   const [copiedIdIndex, setCopiedIdIndex] = useState(null);
@@ -58,10 +59,12 @@ export default function ShareModal({ uploadedFiles, onReset, showToast }) {
       </div>
 
       <h2 style={{ fontSize: '1.85rem', fontWeight: 800, marginBottom: '0.4rem', color: '#000000' }}>
-        Upload Successful!
+        {uploadedFiles[0]?.isP2P ? 'Live P2P Link Ready!' : 'Upload Successful!'}
       </h2>
-      <p style={{ color: 'var(--text-muted)', fontSize: '0.95rem', maxWidth: '520px', margin: '0 auto 1.5rem', fontWeight: 500 }}>
-        Your file is uploaded and ready. Copy the shareable download link or scan the QR code below.
+      <p style={{ color: 'var(--text-muted)', fontSize: '0.95rem', maxWidth: '540px', margin: '0 auto 1.5rem', fontWeight: 500 }}>
+        {uploadedFiles[0]?.isP2P
+          ? 'Keep this tab open until your receiver completes the download. Zero server disk used.'
+          : 'Your file is uploaded and ready. Copy the shareable download link or scan the QR code below.'}
       </p>
 
       {uploadedFiles.map((file, idx) => {
@@ -89,11 +92,64 @@ export default function ShareModal({ uploadedFiles, onReset, showToast }) {
                 </h4>
                 <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.35rem', flexWrap: 'wrap' }}>
                   <span className="chip chip-downloads">{formatBytes(file.size)}</span>
+                  {file.isP2P && (
+                    <span className="chip chip-code">Direct P2P &bull; 5GB+</span>
+                  )}
                   {file.expiresAt && <span className="chip chip-expiry">{formatExpiry(file.expiresAt)}</span>}
                   {file.burnAfterDownload && <span className="chip chip-burn">1-time download</span>}
                 </div>
               </div>
             </div>
+
+            {/* Live P2P Status Panel */}
+            {file.isP2P && (
+              <div
+                id="p2p-sender-status-box"
+                style={{
+                  background: '#fafafa',
+                  border: '2px solid #000000',
+                  borderRadius: '12px',
+                  padding: '1rem 1.25rem',
+                  marginBottom: '1.25rem',
+                  textAlign: 'left',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.88rem', fontWeight: 800, color: '#000000' }}>
+                    <Radio size={16} color="#000000" />
+                    <span>{p2pState?.message || 'Waiting for receiver to connect...'}</span>
+                  </span>
+                  {p2pState?.progress?.speedBps > 0 && (
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem', fontWeight: 700, color: '#000000' }}>
+                      {formatBytes(p2pState.progress.speedBps)}/s
+                    </span>
+                  )}
+                </div>
+
+                {(p2pState?.status === 'streaming' || p2pState?.status === 'completed') && (
+                  <div style={{ marginTop: '0.75rem' }}>
+                    <div className="progress-header" style={{ marginBottom: '0.35rem' }}>
+                      <span style={{ fontSize: '0.8rem' }}>
+                        {formatBytes(p2pState?.progress?.sent || 0)} / {formatBytes(p2pState?.progress?.total || file.size)}
+                      </span>
+                      <span>{p2pState?.progress?.percent || 0}%</span>
+                    </div>
+                    <div className="progress-track">
+                      <div
+                        className="progress-fill"
+                        style={{ width: `${p2pState?.progress?.percent || 0}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {p2pState?.error && (
+                  <p style={{ marginTop: '0.5rem', fontSize: '0.82rem', fontWeight: 700, color: '#000000' }}>
+                    {p2pState.error}
+                  </p>
+                )}
+              </div>
+            )}
 
             {/* Shareable Link Box */}
             <div style={{ marginBottom: '1.25rem', textAlign: 'left' }}>
@@ -214,28 +270,30 @@ export default function ShareModal({ uploadedFiles, onReset, showToast }) {
                 <span>Open Download Page</span>
               </button>
 
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => {
-                  if (file.blob) {
-                    const u = URL.createObjectURL(file.blob);
-                    const a = document.createElement('a');
-                    a.href = u;
-                    a.download = file.originalName;
-                    document.body.appendChild(a);
-                    a.click();
-                    document.body.removeChild(a);
-                    URL.revokeObjectURL(u);
-                  } else {
-                    window.location.href = `/api/download/${transferId}`;
-                  }
-                }}
-                id={`direct-download-btn-${idx}`}
-              >
-                <Download size={16} color="#000000" />
-                <span>Direct Download</span>
-              </button>
+              {!file.isP2P && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    if (file.blob) {
+                      const u = URL.createObjectURL(file.blob);
+                      const a = document.createElement('a');
+                      a.href = u;
+                      a.download = file.originalName;
+                      document.body.appendChild(a);
+                      a.click();
+                      document.body.removeChild(a);
+                      URL.revokeObjectURL(u);
+                    } else {
+                      window.location.href = `/api/download/${transferId}`;
+                    }
+                  }}
+                  id={`direct-download-btn-${idx}`}
+                >
+                  <Download size={16} color="#000000" />
+                  <span>Direct Download</span>
+                </button>
+              )}
             </div>
           </div>
         );

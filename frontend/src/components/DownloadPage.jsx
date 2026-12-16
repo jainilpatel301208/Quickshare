@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Download, 
   FileText, 
@@ -8,17 +8,18 @@ import {
   Archive, 
   Code, 
   File, 
-  Clock, 
   Flame, 
   ShieldCheck, 
   FileX, 
   ArrowLeft, 
   CheckCircle2, 
   Loader2,
-  Share2
+  Share2,
+  Radio
 } from 'lucide-react';
 import { formatBytes, formatTimeAgo, formatExpiry, getFileCategory } from '../utils/formatters';
 import { getClientTransfer, deleteClientTransfer } from '../utils/clientStorage';
+import { startP2PDownload } from '../utils/p2pTransfer';
 
 export default function DownloadPage({ transferId, onGoHome, showToast }) {
   const [fileData, setFileData] = useState(null);
@@ -27,6 +28,14 @@ export default function DownloadPage({ transferId, onGoHome, showToast }) {
   const [errorMessage, setErrorMessage] = useState('');
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadCompleted, setDownloadCompleted] = useState(false);
+  const [p2pProgress, setP2pProgress] = useState(null);
+  const [p2pStatusText, setP2pStatusText] = useState('');
+  const [p2pError, setP2pError] = useState('');
+  const p2pCancelRef = useRef(null);
+
+  useEffect(() => () => {
+    p2pCancelRef.current?.cancel?.();
+  }, []);
 
   useEffect(() => {
     if (!transferId) {
@@ -86,8 +95,46 @@ export default function DownloadPage({ transferId, onGoHome, showToast }) {
     setIsLoading(false);
   };
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
     if (!fileData) return;
+
+    if (fileData.isP2P) {
+      setIsDownloading(true);
+      setDownloadCompleted(false);
+      setP2pError('');
+      setP2pStatusText('Connecting to sender...');
+      setP2pProgress({ received: 0, total: fileData.size, percent: 0, speedBps: 0 });
+
+      try {
+        p2pCancelRef.current = await startP2PDownload({
+          idOrCode: fileData.transferId || fileData.id,
+          originalName: fileData.originalName,
+          size: fileData.size,
+          mimeType: fileData.mimeType,
+          onStatusChange: (status, message) => {
+            setP2pStatusText(message);
+          },
+          onProgress: (progress) => {
+            setP2pProgress(progress);
+          },
+          onComplete: () => {
+            setIsDownloading(false);
+            setDownloadCompleted(true);
+            showToast(`Downloaded "${fileData.originalName}"!`, 'success');
+          },
+          onError: (msg) => {
+            setIsDownloading(false);
+            setP2pError(msg);
+            showToast(msg, 'error');
+          },
+        });
+      } catch (err) {
+        setIsDownloading(false);
+        setP2pError(err.message || 'Unable to start P2P download.');
+        showToast(err.message || 'Unable to start P2P download.', 'error');
+      }
+      return;
+    }
 
     setIsDownloading(true);
     setDownloadCompleted(true);
@@ -237,8 +284,8 @@ export default function DownloadPage({ transferId, onGoHome, showToast }) {
 
             <div style={{ marginBottom: '0.75rem' }}>
               <span className="hero-pill">
-                <ShieldCheck size={14} color="#000000" />
-                <span>Ready for Download</span>
+                {fileData.isP2P ? <Radio size={14} color="#000000" /> : <ShieldCheck size={14} color="#000000" />}
+                <span>{fileData.isP2P ? 'Live P2P Stream Ready' : 'Ready for Download'}</span>
               </span>
             </div>
 
@@ -289,7 +336,7 @@ export default function DownloadPage({ transferId, onGoHome, showToast }) {
               <div>
                 <span style={{ fontSize: '0.75rem', color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700 }}>Availability</span>
                 <p style={{ fontSize: '1rem', fontWeight: 700, color: '#000000', marginTop: '0.15rem' }}>
-                  {formatExpiry(fileData.expiresAt)}
+                  {fileData.isP2P ? 'Direct P2P (Live)' : formatExpiry(fileData.expiresAt)}
                 </p>
               </div>
             </div>
@@ -314,6 +361,41 @@ export default function DownloadPage({ transferId, onGoHome, showToast }) {
             )}
           </div>
 
+          {/* P2P Streaming Progress */}
+          {fileData.isP2P && (isDownloading || p2pError) && (
+            <div style={{ marginBottom: '1.25rem' }} id="p2p-download-progress">
+              {p2pProgress && isDownloading && (
+                <div className="progress-container" style={{ marginTop: 0 }}>
+                  <div className="progress-header">
+                    <span>
+                      {p2pStatusText || 'Receiving...'} ({formatBytes(p2pProgress.received)} / {formatBytes(p2pProgress.total)})
+                      {p2pProgress.speedBps > 0 ? ` • ${formatBytes(p2pProgress.speedBps)}/s` : ''}
+                    </span>
+                    <span>{p2pProgress.percent}%</span>
+                  </div>
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${p2pProgress.percent}%` }} />
+                  </div>
+                </div>
+              )}
+              {p2pError && (
+                <div
+                  style={{
+                    marginTop: '0.75rem',
+                    padding: '0.85rem 1rem',
+                    background: '#000000',
+                    color: '#ffffff',
+                    borderRadius: '10px',
+                    fontSize: '0.86rem',
+                    fontWeight: 600,
+                  }}
+                >
+                  {p2pError}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Download Button */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
             <button
@@ -326,7 +408,7 @@ export default function DownloadPage({ transferId, onGoHome, showToast }) {
               {isDownloading ? (
                 <>
                   <Loader2 size={20} className="animate-spin" color="#ffffff" />
-                  <span>Preparing Download...</span>
+                  <span>{fileData.isP2P ? `Receiving (${p2pProgress?.percent || 0}%)...` : 'Preparing Download...'}</span>
                 </>
               ) : (
                 <>
@@ -349,7 +431,9 @@ export default function DownloadPage({ transferId, onGoHome, showToast }) {
                 }}
               >
                 <CheckCircle2 size={16} color="#000000" />
-                <span>Download started! Check your downloads folder.</span>
+                <span>
+                  {fileData.isP2P ? 'Direct P2P download complete!' : 'Download started! Check your downloads folder.'}
+                </span>
               </div>
             )}
           </div>

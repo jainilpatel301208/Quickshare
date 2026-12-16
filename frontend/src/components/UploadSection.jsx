@@ -16,16 +16,19 @@ import {
   AlertCircle,
   Loader2,
   Zap,
-  Globe
+  Globe,
+  Radio
 } from 'lucide-react';
 import { formatBytes, getFileCategory, computeExpiryIso } from '../utils/formatters';
 import { saveClientTransfer } from '../utils/clientStorage';
+import { startP2PSenderSession } from '../utils/p2pTransfer';
 
 const CHUNK_THRESHOLD_BYTES = 20 * 1024 * 1024; // 20 MB
 const CHUNK_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB per chunk (safe for cloud proxies like Render)
 const OFFLINE_MAX_BYTES = 250 * 1024 * 1024; // 250 MB safety cap for browser IndexedDB fallback
 
-export default function UploadSection({ onUploadSuccess, showToast }) {
+export default function UploadSection({ onUploadSuccess, showToast, onP2PBind, onP2PUpdate }) {
+  const [transferMode, setTransferMode] = useState('cloud'); // 'cloud' | 'p2p'
   const [isDragOver, setIsDragOver] = useState(false);
   const [selectedFile, setSelectedFile] = useState(null);
   const [expiry, setExpiry] = useState('24h');
@@ -307,6 +310,62 @@ export default function UploadSection({ onUploadSuccess, showToast }) {
     setUploadStats({ loaded: 0, total: selectedFile.size, percent: 1 });
 
     const backendOnline = await checkBackendReachable();
+
+    if (transferMode === 'p2p') {
+      if (!backendOnline) {
+        failUpload('Direct P2P signaling requires the QuickShare backend server (offline in static Client Mode).');
+        return;
+      }
+
+      try {
+        setUploadStatusText('Creating live P2P share room...');
+        setUploadProgress(50);
+        const session = await startP2PSenderSession({
+          file: selectedFile,
+          onStatusChange: (status, message) => {
+            onP2PUpdate?.({ status, message, error: '' });
+          },
+          onProgress: (progress) => {
+            onP2PUpdate?.({ progress });
+          },
+          onPeerComplete: () => {
+            showToast('Direct P2P file delivery finished!', 'success');
+          },
+          onError: (message) => {
+            onP2PUpdate?.({ error: message });
+            showToast(message, 'error');
+          },
+        });
+
+        onP2PBind?.(session.stop, {
+          transferId: session.transferId,
+          status: 'waiting',
+          message: 'Waiting for receiver to connect...',
+          progress: { sent: 0, total: selectedFile.size, percent: 0, speedBps: 0 },
+          error: '',
+        });
+
+        finishUploadSuccess(
+          {
+            transferId: session.transferId,
+            id: session.transferId,
+            shortCode: session.shortCode,
+            originalName: session.fileMeta.originalName,
+            mimeType: session.fileMeta.mimeType,
+            size: session.fileMeta.size,
+            uploadedAt: new Date().toISOString(),
+            expiresAt: null,
+            burnAfterDownload: false,
+            isP2P: true,
+          },
+          'Live P2P link ready! Keep this tab open while sharing.'
+        );
+      } catch (err) {
+        failUpload(err.message || 'Failed to start Direct P2P session.');
+      }
+      return;
+    }
+
     if (!backendOnline) {
       await performClientUpload(selectedFile);
       return;
@@ -341,6 +400,74 @@ export default function UploadSection({ onUploadSuccess, showToast }) {
   return (
     <div className="transfer-card-wrapper" id="upload-card-wrapper">
       <div className="glass-card transfer-main-card" id="upload-zone-card">
+        {/* Transfer Mode Switcher */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+            gap: '0.65rem',
+            marginBottom: '1.25rem',
+          }}
+          role="group"
+          aria-label="Transfer Mode"
+        >
+          <button
+            type="button"
+            onClick={() => !isUploading && setTransferMode('cloud')}
+            disabled={isUploading}
+            id="mode-cloud-btn"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.75rem',
+              padding: '0.75rem 1rem',
+              borderRadius: '12px',
+              border: '2px solid #000000',
+              background: transferMode === 'cloud' ? '#000000' : '#ffffff',
+              color: transferMode === 'cloud' ? '#ffffff' : '#000000',
+              cursor: isUploading ? 'not-allowed' : 'pointer',
+              textAlign: 'left',
+              transition: 'all 0.15s ease',
+            }}
+          >
+            <CloudUpload size={20} color={transferMode === 'cloud' ? '#ffffff' : '#000000'} style={{ flexShrink: 0 }} />
+            <div>
+              <div style={{ fontSize: '0.88rem', fontWeight: 800 }}>Cloud Link (24h)</div>
+              <div style={{ fontSize: '0.72rem', opacity: 0.78, fontWeight: 500 }}>
+                Download anytime for 24h
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => !isUploading && setTransferMode('p2p')}
+            disabled={isUploading}
+            id="mode-p2p-btn"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.75rem',
+              padding: '0.75rem 1rem',
+              borderRadius: '12px',
+              border: '2px solid #000000',
+              background: transferMode === 'p2p' ? '#000000' : '#ffffff',
+              color: transferMode === 'p2p' ? '#ffffff' : '#000000',
+              cursor: isUploading ? 'not-allowed' : 'pointer',
+              textAlign: 'left',
+              transition: 'all 0.15s ease',
+            }}
+          >
+            <Radio size={20} color={transferMode === 'p2p' ? '#ffffff' : '#000000'} style={{ flexShrink: 0 }} />
+            <div>
+              <div style={{ fontSize: '0.88rem', fontWeight: 800 }}>Direct P2P (5GB+ Free)</div>
+              <div style={{ fontSize: '0.72rem', opacity: 0.78, fontWeight: 500 }}>
+                Zero server storage • Keep tab open
+              </div>
+            </div>
+          </button>
+        </div>
+
         {/* Hidden File Input */}
         <input
           type="file"
@@ -369,7 +496,9 @@ export default function UploadSection({ onUploadSuccess, showToast }) {
           </h3>
           
           <p className="dropzone-desc">
-            Direct temporary storage &bull; Unlimited file size (5GB+ supported) &bull; 24h Auto-Expiry
+            {transferMode === 'p2p'
+              ? 'Device-to-device WebRTC stream • Unlimited 5GB+ • Zero server disk used'
+              : 'Direct temporary storage • Unlimited file size (5GB+ supported) • 24h Auto-Expiry'}
           </p>
 
           <div className="dropzone-action-row" onClick={(e) => e.stopPropagation()}>
@@ -469,36 +598,82 @@ export default function UploadSection({ onUploadSuccess, showToast }) {
           </div>
         )}
 
-        {/* Expiry and Burn Settings */}
-        <div className="upload-options-bar">
-          <div className="option-group">
-            <Clock size={16} color="#000000" />
-            <span className="option-label">Expires in:</span>
-            <select
-              className="select-input"
-              value={expiry}
-              onChange={(e) => setExpiry(e.target.value)}
+        {/* Large File Tip for Cloud Mode */}
+        {selectedFile && transferMode === 'cloud' && selectedFile.size > 250 * 1024 * 1024 && (
+          <div
+            style={{
+              marginTop: '1rem',
+              padding: '0.85rem 1rem',
+              background: '#f4f4f5',
+              border: '2px solid #000000',
+              borderRadius: '10px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.75rem',
+              flexWrap: 'wrap',
+              fontSize: '0.84rem',
+              fontWeight: 600,
+              color: '#000000',
+            }}
+            id="p2p-recommend-banner"
+          >
+            <span>
+              Large file ({formatBytes(selectedFile.size)}): Use Direct P2P for instant zero-storage transfer without server disk limits.
+            </span>
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ padding: '0.35rem 0.75rem', fontSize: '0.78rem' }}
+              onClick={() => setTransferMode('p2p')}
               disabled={isUploading}
-              id="expiry-select"
             >
-              <option value="24h">24 Hours (Standard)</option>
-              <option value="1h">1 Hour</option>
-              <option value="10m">10 Minutes</option>
-            </select>
+              Switch to Direct P2P
+            </button>
           </div>
+        )}
 
-          <label className="toggle-label" title="Automatically destroys the file after it is downloaded once">
-            <input
-              type="checkbox"
-              checked={burnAfterDownload}
-              onChange={(e) => setBurnAfterDownload(e.target.checked)}
-              disabled={isUploading}
-              id="burn-checkbox"
-            />
-            <Flame size={16} color="#000000" />
-            <span>Burn after 1st download</span>
-          </label>
-        </div>
+        {/* Expiry and Burn Settings (Cloud Mode) or Live P2P Info */}
+        {transferMode === 'cloud' ? (
+          <div className="upload-options-bar">
+            <div className="option-group">
+              <Clock size={16} color="#000000" />
+              <span className="option-label">Expires in:</span>
+              <select
+                className="select-input"
+                value={expiry}
+                onChange={(e) => setExpiry(e.target.value)}
+                disabled={isUploading}
+                id="expiry-select"
+              >
+                <option value="24h">24 Hours (Standard)</option>
+                <option value="1h">1 Hour</option>
+                <option value="10m">10 Minutes</option>
+              </select>
+            </div>
+
+            <label className="toggle-label" title="Automatically destroys the file after it is downloaded once">
+              <input
+                type="checkbox"
+                checked={burnAfterDownload}
+                onChange={(e) => setBurnAfterDownload(e.target.checked)}
+                disabled={isUploading}
+                id="burn-checkbox"
+              />
+              <Flame size={16} color="#000000" />
+              <span>Burn after 1st download</span>
+            </label>
+          </div>
+        ) : (
+          <div className="upload-options-bar" id="p2p-mode-info">
+            <div className="option-group">
+              <Radio size={16} color="#000000" />
+              <span style={{ fontSize: '0.86rem', fontWeight: 700, color: '#000000' }}>
+                Direct P2P Streaming: Instant link creation &bull; Streams while this tab stays open
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* Upload Progress Bar */}
         {isUploading && (
@@ -539,11 +714,11 @@ export default function UploadSection({ onUploadSuccess, showToast }) {
               </>
             ) : (
               <>
-                <CloudUpload size={20} color="#ffffff" />
+                {transferMode === 'p2p' ? <Radio size={20} color="#ffffff" /> : <CloudUpload size={20} color="#ffffff" />}
                 <span>
                   {selectedFile 
-                    ? `Upload "${selectedFile.name.length > 25 ? selectedFile.name.slice(0, 22) + '...' : selectedFile.name}"` 
-                    : 'Upload'}
+                    ? `${transferMode === 'p2p' ? 'Share Live' : 'Upload'} "${selectedFile.name.length > 25 ? selectedFile.name.slice(0, 22) + '...' : selectedFile.name}"` 
+                    : transferMode === 'p2p' ? 'Create Live P2P Link' : 'Upload'}
                 </span>
                 <ArrowUpRight size={18} color="#ffffff" />
               </>

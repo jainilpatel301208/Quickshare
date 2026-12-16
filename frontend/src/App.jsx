@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Navbar from './components/Navbar';
 import UploadSection from './components/UploadSection';
 import ShareModal from './components/ShareModal';
@@ -6,7 +6,7 @@ import ReceiveSection from './components/ReceiveSection';
 import DownloadPage from './components/DownloadPage';
 import ActiveTransfers from './components/ActiveTransfers';
 import Toast from './components/Toast';
-import { Send, DownloadCloud, Sparkles } from 'lucide-react';
+import { Send, DownloadCloud } from 'lucide-react';
 import { getAllClientTransfers, deleteClientTransfer } from './utils/clientStorage';
 
 export default function App() {
@@ -18,6 +18,18 @@ export default function App() {
   const [initialCodeParam, setInitialCodeParam] = useState('');
   const [downloadPageTransferId, setDownloadPageTransferId] = useState(null);
   const [toasts, setToasts] = useState([]);
+  const [p2pState, setP2pState] = useState(null);
+  const p2pStopRef = useRef(null);
+
+  const stopActiveP2P = () => {
+    if (p2pStopRef.current) {
+      p2pStopRef.current();
+      p2pStopRef.current = null;
+    }
+    setP2pState(null);
+  };
+
+  useEffect(() => () => stopActiveP2P(), []);
 
   // Toast notification helper
   const showToast = (message, type = 'info') => {
@@ -75,6 +87,7 @@ export default function App() {
   }, []);
 
   const navigateToHome = () => {
+    stopActiveP2P();
     setDownloadPageTransferId(null);
     setUploadedFiles(null);
     setActiveTab('send');
@@ -121,6 +134,7 @@ export default function App() {
   };
 
   const handleResetUpload = () => {
+    stopActiveP2P();
     setUploadedFiles(null);
     fetchFiles();
   };
@@ -190,6 +204,7 @@ export default function App() {
                   type="button"
                   className={`tab-btn ${activeTab === 'send' ? 'active' : ''}`}
                   onClick={() => {
+                    stopActiveP2P();
                     setActiveTab('send');
                     setUploadedFiles(null);
                   }}
@@ -219,11 +234,20 @@ export default function App() {
                     uploadedFiles={uploadedFiles}
                     onReset={handleResetUpload}
                     showToast={showToast}
+                    p2pState={p2pState}
                   />
                 ) : (
                   <UploadSection
                     onUploadSuccess={handleUploadSuccess}
                     showToast={showToast}
+                    onP2PBind={(stopFn, initialState) => {
+                      stopActiveP2P();
+                      p2pStopRef.current = stopFn;
+                      setP2pState(initialState);
+                    }}
+                    onP2PUpdate={(patch) => {
+                      setP2pState((prev) => ({ ...(prev || {}), ...patch }));
+                    }}
                   />
                 )}
               </div>

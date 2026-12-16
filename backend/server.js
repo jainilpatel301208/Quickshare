@@ -6,6 +6,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import { WebSocketServer } from 'ws';
 
 dotenv.config();
 
@@ -33,6 +34,8 @@ const PROTECTED_UPLOAD_FILES = new Set(['.gitkeep', '.transfers.json']);
 const filesStore = new Map();
 const shortCodeMap = new Map();
 const chunkUploads = new Map();
+const p2pRooms = new Map();
+const p2pCodeMap = new Map();
 
 function saveStoreToDisk() {
   try {
@@ -84,7 +87,7 @@ function generateUniqueShortCode() {
   do {
     code = Math.floor(100000 + Math.random() * 900000).toString();
     attempts++;
-  } while (shortCodeMap.has(code) && attempts < 100);
+  } while ((shortCodeMap.has(code) || p2pCodeMap.has(code)) && attempts < 100);
   return code;
 }
 
@@ -446,7 +449,7 @@ app.delete('/api/upload/:uploadId', (req, res) => {
 // 3. Get active files
 app.get('/api/files', (req, res) => {
   cleanupExpiredFiles();
-  const fileList = Array.from(filesStore.values()).map((f) => ({
+  const serverFiles = Array.from(filesStore.values()).map((f) => ({
     transferId: f.transferId,
     id: f.id,
     shortCode: f.shortCode,
@@ -460,6 +463,21 @@ app.get('/api/files', (req, res) => {
     downloadUrl: f.downloadUrl,
   }));
 
+  const p2pFiles = Array.from(p2pRooms.values()).map((room) => ({
+    transferId: room.roomId,
+    id: room.roomId,
+    shortCode: room.shortCode,
+    originalName: room.fileMeta.originalName,
+    mimeType: room.fileMeta.mimeType,
+    size: room.fileMeta.size,
+    uploadedAt: room.createdAt,
+    expiresAt: null,
+    burnAfterDownload: false,
+    downloadCount: room.downloadCount || 0,
+    isP2P: true,
+  }));
+
+  const fileList = [...serverFiles, ...p2pFiles];
   fileList.sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
 
   res.json({
@@ -468,14 +486,31 @@ app.get('/api/files', (req, res) => {
   });
 });
 
-// 4. Get file metadata by Transfer ID or Short Code
+// 4. Get file metadata by Transfer ID or Short Code (checks server files & live P2P rooms)
 app.get('/api/files/:idOrCode', (req, res) => {
   const { idOrCode } = req.params;
   const transferId = shortCodeMap.get(idOrCode) || idOrCode;
   const file = filesStore.get(transferId);
 
   if (!file) {
-    return res.status(404).json({ error: 'Transfer not found or has been removed.' });
+    const p2pRoomId = p2pCodeMap.get(idOrCode) || idOrCode;
+    const p2pRoom = p2pRooms.get(p2pRoomId);
+    if (p2pRoom && p2pRoom.senderWs.readyState === 1) {
+      return res.json({
+        transferId: p2pRoom.roomId,
+        id: p2pRoom.roomId,
+        shortCode: p2pRoom.shortCode,
+        originalName: p2pRoom.fileMeta.originalName,
+        mimeType: p2pRoom.fileMeta.mimeType,
+        size: p2pRoom.fileMeta.size,
+        uploadedAt: p2pRoom.createdAt,
+        expiresAt: null,
+        burnAfterDownload: false,
+        downloadCount: p2pRoom.downloadCount || 0,
+        isP2P: true,
+      });
+    }
+    return res.status(404).json({ error: 'Transfer not found, expired, or sender went offline.' });
   }
 
   // Check 24-hour expiration
@@ -536,17 +571,23 @@ app.get('/api/download/:idOrCode', (req, res) => {
   });
 });
 
-// 6. Delete file manually
+// 6. Delete file or close P2P room manually
 app.delete('/api/files/:id', (req, res) => {
   const { id } = req.params;
   const file = filesStore.get(id);
 
-  if (!file) {
-    return res.status(404).json({ error: 'Transfer not found.' });
+  if (file) {
+    removeFileRecord(id);
+    return res.json({ message: 'File deleted successfully.' });
   }
 
-  removeFileRecord(id);
-  res.json({ message: 'File deleted successfully.' });
+  const p2pRoom = p2pRooms.get(id);
+  if (p2pRoom) {
+    closeP2PRoom(id, 'Transfer closed by user.');
+    return res.json({ message: 'Live P2P transfer closed.' });
+  }
+
+  return res.status(404).json({ error: 'Transfer not found.' });
 });
 
 // 7. Serve compiled frontend in production (Single-Service full-stack deployment)
@@ -554,9 +595,27 @@ const frontendDist = path.join(__dirname, '../frontend/dist');
 if (fs.existsSync(frontendDist)) {
   app.use(express.static(frontendDist));
   app.use((req, res, next) => {
-    if (req.path.startsWith('/api')) return next();
+    if (req.path.startsWith('/api') || req.path.startsWith('/ws')) return next();
     res.sendFile(path.join(frontendDist, 'index.html'));
   });
+}
+
+// Helper: Cleanly close a P2P WebRTC signaling room
+function sendWsJson(ws, payload) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function closeP2PRoom(roomId, reason = 'Sender disconnected') {
+  const room = p2pRooms.get(roomId);
+  if (!room) return;
+  for (const receiverWs of room.receivers.values()) {
+    sendWsJson(receiverWs, { type: 'room-closed', reason });
+  }
+  p2pCodeMap.delete(room.shortCode);
+  p2pRooms.delete(roomId);
+  console.log(`[P2P] Closed room ${roomId} (${reason})`);
 }
 
 // Start Server
@@ -570,3 +629,126 @@ server.timeout = 0; // No socket timeout
 server.requestTimeout = 0; // Disable Node 18+ default 5-minute request timeout
 server.keepAliveTimeout = 300000; // 5 minutes keepalive
 server.headersTimeout = 305000;
+
+// WebSocket Signaling Server for Unlimited Direct P2P (WebRTC) Transfers
+const wss = new WebSocketServer({ server, path: '/ws/p2p' });
+
+wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  let role = null;
+  let activeRoomId = null;
+  let peerId = null;
+
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+
+  ws.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'create-room' && msg.fileMeta) {
+      const roomId = `p2p-${uuidv4()}`;
+      const shortCode = generateUniqueShortCode();
+      const room = {
+        roomId,
+        shortCode,
+        fileMeta: {
+          originalName: String(msg.fileMeta.originalName || 'file'),
+          size: Number(msg.fileMeta.size) || 0,
+          mimeType: String(msg.fileMeta.mimeType || 'application/octet-stream'),
+        },
+        senderWs: ws,
+        receivers: new Map(),
+        downloadCount: 0,
+        createdAt: new Date().toISOString(),
+      };
+      p2pRooms.set(roomId, room);
+      p2pCodeMap.set(shortCode, roomId);
+      role = 'sender';
+      activeRoomId = roomId;
+
+      console.log(`[P2P] Room created: ${roomId} (code ${shortCode}) for "${room.fileMeta.originalName}" (${room.fileMeta.size}B)`);
+      sendWsJson(ws, {
+        type: 'room-created',
+        transferId: roomId,
+        shortCode,
+        fileMeta: room.fileMeta,
+      });
+      return;
+    }
+
+    if (msg.type === 'join-room' && msg.idOrCode) {
+      const targetId = p2pCodeMap.get(msg.idOrCode) || msg.idOrCode;
+      const room = p2pRooms.get(targetId);
+      if (!room || room.senderWs.readyState !== 1) {
+        sendWsJson(ws, { type: 'error', error: 'P2P transfer not found or sender is offline.' });
+        return;
+      }
+
+      role = 'receiver';
+      activeRoomId = room.roomId;
+      peerId = uuidv4();
+      room.receivers.set(peerId, ws);
+
+      sendWsJson(ws, {
+        type: 'joined-room',
+        transferId: room.roomId,
+        peerId,
+        fileMeta: room.fileMeta,
+      });
+      sendWsJson(room.senderWs, {
+        type: 'peer-joined',
+        peerId,
+      });
+      return;
+    }
+
+    if (msg.type === 'transfer-complete' && role === 'sender' && activeRoomId) {
+      const room = p2pRooms.get(activeRoomId);
+      if (room) room.downloadCount += 1;
+      return;
+    }
+
+    // Relay SDP offers, answers, and ICE candidates
+    if (['offer', 'answer', 'ice-candidate'].includes(msg.type) && activeRoomId) {
+      const room = p2pRooms.get(activeRoomId);
+      if (!room) return;
+
+      if (role === 'sender' && msg.peerId) {
+        const target = room.receivers.get(msg.peerId);
+        sendWsJson(target, msg);
+      } else if (role === 'receiver' && peerId) {
+        sendWsJson(room.senderWs, { ...msg, peerId });
+      }
+    }
+  });
+
+  ws.on('close', () => {
+    if (role === 'sender' && activeRoomId) {
+      closeP2PRoom(activeRoomId, 'Sender closed the transfer.');
+    } else if (role === 'receiver' && activeRoomId && peerId) {
+      const room = p2pRooms.get(activeRoomId);
+      if (room) {
+        room.receivers.delete(peerId);
+        sendWsJson(room.senderWs, { type: 'peer-left', peerId });
+      }
+    }
+  });
+});
+
+// Keepalive ping to prevent cloud proxies (Render) from dropping idle WebSockets
+setInterval(() => {
+  for (const client of wss.clients) {
+    if (client.isAlive === false) {
+      client.terminate();
+      continue;
+    }
+    client.isAlive = false;
+    client.ping();
+  }
+}, 25000);

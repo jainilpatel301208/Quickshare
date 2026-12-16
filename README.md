@@ -28,25 +28,24 @@ npm run dev
 
 ## ⚡ Key Features
 
-1. **Unlimited File Uploads (5GB+ Supported)**:
-   - No file size cap. Upload multi-gigabyte files (5GB, 10GB+) smoothly.
-   - Built with high-speed direct disk streaming so large files never exhaust server RAM.
-   - Socket timeouts are disabled (`timeout = 0`) to support long multi-gigabyte transfers.
+1. **Direct P2P Mode (5GB+ Free — Zero Server Disk)**:
+   - Streams files directly browser-to-browser using **WebRTC DataChannels** + **WebSocket signaling** (`/ws/p2p`).
+   - Uses **0 MB of server storage**, works seamlessly on free cloud tiers like Render for 5GB+ transfers, and uses Disk/OPFS streaming on the receiver side to avoid RAM exhaustion.
 
-2. **Solid Black & White Monochrome UI**:
-   - Clean, high-contrast, modern aesthetic in pure `#000000` and `#ffffff`.
+2. **Cloud Link (24h Auto-Expiry & Chunked Uploads)**:
+   - Uploads files > 20 MB in 10 MB binary chunks to disk (`backend/uploads/`) so reverse proxies don't time out.
+   - Supports optional "Burn after 1st download" and automatic 24-hour cleanup.
 
-3. **Instant Shareable Links & QR Codes**:
-   - **Shareable Link**: Click **"Copy Link"** to copy `http://localhost:5173/download/<transferId>`.
-   - **QR Code**: Every uploaded file automatically generates an interactive QR code ready for instant mobile phone scanning.
-   - **Quick Code**: 6-digit numeric code for fast cross-device entry.
+3. **Solid Black & White Monochrome UI**:
+   - Clean, high-contrast aesthetic in pure `#000000` and `#ffffff`.
 
-4. **Dedicated Download Page**:
-   - Opening the share link loads the dedicated download page displaying the file name, size, type, and **"Download File"** button.
-   - If the link is invalid or expired, a clear error message is shown instead of a blank screen.
+4. **Instant Shareable Links, QR Codes & 6-Digit Quick Codes**:
+   - **Shareable Link**: Click **"Copy Link"** to copy `/?download=<transferId>`.
+   - **QR Code**: Automatically generated SVG QR code for instant phone camera scanning.
+   - **Quick Code**: 6-digit numeric PIN for fast cross-device entry on the Receive tab.
 
-5. **24-Hour Auto-Expiry**:
-   - Files are automatically expired after 24 hours. Expired files and disk storage are cleaned up permanently and automatically.
+5. **Dedicated Download Page**:
+   - Shows file name, size, type, live streaming progress (for P2P), and clear error states for invalid or expired links.
 
 ---
 

@@ -1,20 +1,29 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { 
   Search, 
   Download, 
   File,
   AlertCircle,
   Loader2,
-  Flame
+  Flame,
+  Radio
 } from 'lucide-react';
 import { formatBytes, formatExpiry } from '../utils/formatters';
 import { getClientTransfer, deleteClientTransfer } from '../utils/clientStorage';
+import { startP2PDownload } from '../utils/p2pTransfer';
 
 export default function ReceiveSection({ initialCode = '', showToast }) {
   const [code, setCode] = useState(initialCode);
   const [fileData, setFileData] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [p2pProgress, setP2pProgress] = useState(null);
+  const p2pCancelRef = useRef(null);
+
+  useEffect(() => () => {
+    p2pCancelRef.current?.cancel?.();
+  }, []);
 
   const lookupFile = useCallback(async (codeToLookup) => {
     const trimmed = (codeToLookup ?? '').trim();
@@ -69,8 +78,37 @@ export default function ReceiveSection({ initialCode = '', showToast }) {
     }
   }, [initialCode, lookupFile]);
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
     if (!fileData) return;
+
+    if (fileData.isP2P) {
+      setIsDownloading(true);
+      setErrorMessage('');
+      setP2pProgress({ received: 0, total: fileData.size, percent: 0, speedBps: 0 });
+      try {
+        p2pCancelRef.current = await startP2PDownload({
+          idOrCode: fileData.transferId || fileData.id,
+          originalName: fileData.originalName,
+          size: fileData.size,
+          mimeType: fileData.mimeType,
+          onProgress: (progress) => setP2pProgress(progress),
+          onComplete: () => {
+            setIsDownloading(false);
+            showToast(`Downloaded "${fileData.originalName}"!`, 'success');
+          },
+          onError: (msg) => {
+            setIsDownloading(false);
+            setErrorMessage(msg);
+            showToast(msg, 'error');
+          },
+        });
+      } catch (err) {
+        setIsDownloading(false);
+        setErrorMessage(err.message || 'Unable to receive P2P transfer.');
+      }
+      return;
+    }
+
     showToast(`Downloading "${fileData.originalName}"...`, 'success');
 
     if (fileData.blob) {
@@ -212,7 +250,13 @@ export default function ReceiveSection({ initialCode = '', showToast }) {
 
           <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', marginBottom: '1.5rem' }}>
             <span className="chip chip-code">Code: {fileData.shortCode}</span>
-            {fileData.expiresAt && <span className="chip chip-expiry">{formatExpiry(fileData.expiresAt)}</span>}
+            {fileData.isP2P ? (
+              <span className="chip chip-expiry">
+                <Radio size={12} color="#000000" /> Direct P2P (Live)
+              </span>
+            ) : (
+              fileData.expiresAt && <span className="chip chip-expiry">{formatExpiry(fileData.expiresAt)}</span>
+            )}
             {fileData.burnAfterDownload && (
               <span className="chip chip-burn">
                 <Flame size={12} color="#ffffff" /> 1-time download
@@ -221,14 +265,39 @@ export default function ReceiveSection({ initialCode = '', showToast }) {
             <span className="chip chip-downloads">Downloads: {fileData.downloadCount}</span>
           </div>
 
+          {fileData.isP2P && isDownloading && p2pProgress && (
+            <div className="progress-container" style={{ marginBottom: '1rem', marginTop: 0 }}>
+              <div className="progress-header">
+                <span>
+                  Receiving ({formatBytes(p2pProgress.received)} / {formatBytes(p2pProgress.total)})
+                  {p2pProgress.speedBps > 0 ? ` • ${formatBytes(p2pProgress.speedBps)}/s` : ''}
+                </span>
+                <span>{p2pProgress.percent}%</span>
+              </div>
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${p2pProgress.percent}%` }} />
+              </div>
+            </div>
+          )}
+
           <button
             type="button"
             className="btn-upload-primary"
             onClick={handleDownload}
+            disabled={isDownloading}
             id="download-file-btn"
           >
-            <Download size={18} color="#ffffff" />
-            <span>Download File Now</span>
+            {isDownloading ? (
+              <>
+                <Loader2 size={18} className="animate-spin" color="#ffffff" />
+                <span>Receiving ({p2pProgress?.percent || 0}%)...</span>
+              </>
+            ) : (
+              <>
+                <Download size={18} color="#ffffff" />
+                <span>Download File Now</span>
+              </>
+            )}
           </button>
         </div>
       )}

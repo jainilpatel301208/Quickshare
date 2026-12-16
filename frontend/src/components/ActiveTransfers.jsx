@@ -124,10 +124,16 @@ export default function ActiveTransfers({
                     <span className="chip chip-downloads">
                       {file.downloadCount} {file.downloadCount === 1 ? 'dl' : 'dls'}
                     </span>
-                    {file.expiresAt && (
+                    {file.isP2P ? (
                       <span className="chip chip-expiry">
-                        {formatExpiry(file.expiresAt)}
+                        Direct P2P (Live)
                       </span>
+                    ) : (
+                      file.expiresAt && (
+                        <span className="chip chip-expiry">
+                          {formatExpiry(file.expiresAt)}
+                        </span>
+                      )
                     )}
                     {file.burnAfterDownload && (
                       <span className="chip chip-burn">
